@@ -1,0 +1,38 @@
+{
+  "manifestVersion": 1,
+  "apiVersion": 1,
+  "id": "weather",
+  "name": "??????",
+  "version": "0.1.0",
+  "author": "Afina Core",
+  "description": "??????? ?????? ? ??????? ????? Open-Meteo.",
+  "type": "host",
+  "category": "weather",
+  "minServerVersion": "0.1.0",
+  "official": true,
+  "defaultEnabled": false,
+  "permissions": [
+    "public"
+  ],
+  "tools": [
+    {
+      "name": "weather_now",
+      "description": "???????????, ????? ? ?????? ?? ?????????? ??????.",
+      "timeoutMs": 9000,
+      "permissions": [],
+      "confirmation": "never",
+      "args": {
+        "type": "object",
+        "properties": {
+          "city": {
+            "type": "string"
+          }
+        },
+        "required": []
+      }
+    }
+  ],
+  "intents": {
+    "weather.now": "weather_now"
+  }
+}
