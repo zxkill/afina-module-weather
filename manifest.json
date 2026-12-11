@@ -3,12 +3,12 @@
   "apiVersion": 1,
   "id": "weather",
   "name": "Погода",
-  "version": "0.2.1",
+  "version": "0.2.2",
   "author": "Afina Core",
   "description": "Текущая погода и прогноз через Open-Meteo по указанному городу.",
   "type": "dex",
   "category": "weather",
-  "minServerVersion": "0.5.1",
+  "minServerVersion": "0.6.12",
   "official": true,
   "defaultEnabled": false,
   "permissions": [
@@ -63,6 +63,18 @@
           }
         }
       }
+    }
+  ],
+  "triggers": [
+    {
+      "intent": "weather.now",
+      "phrases": [
+        "погода",
+        "прогноз",
+        "температура",
+        "осадки",
+        "ветер"
+      ]
     }
   ]
 }
