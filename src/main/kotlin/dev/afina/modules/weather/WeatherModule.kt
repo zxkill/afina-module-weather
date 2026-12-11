@@ -12,8 +12,7 @@ class EntryPoint : ModuleFactory {
 internal class WeatherModule(
     private val weather: WeatherSkill,
     override val manifest: ModuleManifest,
-) : BuiltinModule, WeatherExtension {
-    override suspend fun snapshot(city: String): WeatherSnapshot = weather.snapshot(city)
+) : BuiltinModule {
 
     override suspend fun execute(context: ToolCallContext, tool: ToolManifest): ToolCallResult {
         if (tool.name != "weather_now") {

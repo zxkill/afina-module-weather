@@ -1,6 +1,5 @@
 package dev.afina.modules.weather
 
-import dev.afina.core.integrations.WeatherSnapshot
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 import kotlinx.serialization.json.*
@@ -17,6 +16,21 @@ import kotlin.math.roundToInt
  * web search: one geocoding call (cached) and one Open-Meteo forecast call.
  * The result is a short spoken sentence, similar to the time skill.
  */
+data class WeatherSnapshot(
+    val city: String,
+    val temperature: Int,
+    val feelsLike: Int?,
+    val condition: String,
+    val windMs: Int?,
+    val minToday: Int?,
+    val maxToday: Int?,
+    val precipitationChance: Int?,
+    val updatedAt: Long,
+    val latitude: Double,
+    val longitude: Double,
+    val text: String,
+)
+
 internal class WeatherSkill {
     private data class Place(val name: String, val latitude: Double, val longitude: Double)
     private data class Cached(val at: Long, val snapshot: WeatherSnapshot)

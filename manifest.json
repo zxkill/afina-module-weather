@@ -3,7 +3,7 @@
   "apiVersion": 1,
   "id": "weather",
   "name": "Погода",
-  "version": "0.2.2",
+  "version": "0.2.3",
   "author": "Afina Core",
   "description": "Текущая погода и прогноз через Open-Meteo по указанному городу.",
   "type": "dex",
