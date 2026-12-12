@@ -19,8 +19,9 @@
 ## Документация
 
 1. `README.md` этого репозитория.
-2. `afina-core/docs/INTEGRATIONS.md` — SDK, манифест, установка, подпись.
-3. `afina-core/docs/CORE_INDEPENDENCE.md` — почему погода не в ядре.
+2. `afina-core/docs/MODULE_CONTRACT.md` — полный контракт разработки модулей.
+3. `afina-core/docs/INTEGRATIONS.md` — каталог, установка, подпись.
+4. `afina-core/docs/CORE_INDEPENDENCE.md` — почему погода не в ядре.
 
 ## Сборка
 
