@@ -1,8 +1,12 @@
 package dev.afina.modules.weather
 
 import dev.afina.core.integrations.ModuleManifests
+import dev.afina.core.integrations.ModuleStorage
 import dev.afina.core.integrations.ToolCallContext
 import dev.afina.core.integrations.ToolManifest
+import dev.afina.core.integrations.WidgetContext
+import dev.afina.core.integrations.WidgetPayload
+import dev.afina.core.integrations.WidgetSize
 import dev.afina.core.model.AuthLevel
 import dev.afina.core.model.AuthenticatedPrincipal
 import dev.afina.core.model.CoreRequest
@@ -109,6 +113,79 @@ class WeatherPeriodParserTest {
     }
 
     @Test
+    fun parsesHourlyTimesAndRanges() {
+        val now = today.atTime(14, 0)
+        val nowHour = today.atTime(14, 0)
+        assertEquals(WeatherPeriod.HourlyAt(now.plusHours(1)), WeatherPeriodParser.parse("через час", now))
+        assertEquals(WeatherPeriod.HourlyAt(now.plusHours(2)), WeatherPeriodParser.parse("через 2 часа", now))
+        assertEquals(WeatherPeriod.HourlyAt(now.plusHours(5)), WeatherPeriodParser.parse("через 5 часов", now))
+        assertEquals(WeatherPeriod.HourlyAt(today.atTime(18, 0)), WeatherPeriodParser.parse("сегодня в 18:00", now))
+        assertEquals(WeatherPeriod.HourlyAt(today.atTime(18, 0)), WeatherPeriodParser.parse("сегодня в 18", now))
+        assertEquals(WeatherPeriod.HourlyAt(today.atTime(20, 0)), WeatherPeriodParser.parse("сегодня в 8 вечера", now))
+        assertEquals(
+            WeatherPeriod.HourlyAt(today.plusDays(1).atTime(9, 0)),
+            WeatherPeriodParser.parse("в 9 утра", now),
+        )
+        assertEquals(
+            WeatherPeriod.HourlyAt(today.plusDays(1).atTime(9, 0)),
+            WeatherPeriodParser.parse("завтра в 9 утра", now),
+        )
+        assertEquals(
+            WeatherPeriod.HourlyAt(today.plusDays(4).atTime(18, 0)),
+            WeatherPeriodParser.parse("в пятницу в 18:00", now),
+        )
+
+        assertEquals(WeatherPeriod.HourlyRange(nowHour, 12, HourlyRangeKind.HOURLY), WeatherPeriodParser.parse("по часам", now))
+        assertEquals(WeatherPeriod.HourlyRange(nowHour, 10, HourlyRangeKind.TODAY), WeatherPeriodParser.parse("на сегодня по часам", now))
+        assertEquals(
+            WeatherPeriod.HourlyRange(today.plusDays(1).atStartOfDay(), 24, HourlyRangeKind.TOMORROW),
+            WeatherPeriodParser.parse("на завтра по часам", now),
+        )
+        assertEquals(WeatherPeriod.HourlyRange(nowHour, 3, HourlyRangeKind.HOURS), WeatherPeriodParser.parse("на ближайшие 3 часа", now))
+        assertEquals(WeatherPeriod.HourlyRange(nowHour, 12, HourlyRangeKind.HOURS), WeatherPeriodParser.parse("погода на 12 часов", now))
+    }
+
+    @Test
+    fun parsesPrecipitationQuestions() {
+        val now = today.atTime(14, 0)
+        val nowHour = today.atTime(14, 0)
+        assertEquals(
+            WeatherPeriod.RainOutlook(nowHour, 2, PrecipKind.RAIN, RainQuestion.YES_NO),
+            WeatherPeriodParser.parse("будет ли дождь в ближайшие 2 часа", now),
+        )
+        assertEquals(
+            WeatherPeriod.RainOutlook(nowHour, 1, PrecipKind.RAIN, RainQuestion.YES_NO),
+            WeatherPeriodParser.parse("будет ли дождь в ближайший час", now),
+        )
+        assertEquals(
+            WeatherPeriod.RainOutlook(nowHour, 12, PrecipKind.RAIN, RainQuestion.WHEN_END),
+            WeatherPeriodParser.parse("когда дождь закончится", now),
+        )
+        assertEquals(
+            WeatherPeriod.RainOutlook(nowHour, 12, PrecipKind.RAIN, RainQuestion.TIMING),
+            WeatherPeriodParser.parse("когда будет дождь", now),
+        )
+        assertEquals(
+            WeatherPeriod.RainOutlook(nowHour, 12, PrecipKind.SNOW, RainQuestion.WHEN_END),
+            WeatherPeriodParser.parse("когда снег закончится", now),
+        )
+    }
+
+    @Test
+    fun parsesTemperatureTrends() {
+        val now = today.atTime(14, 0)
+        val nowHour = today.atTime(14, 0)
+        assertEquals(
+            WeatherPeriod.TrendOutlook(nowHour, 12, TrendDirection.WARM),
+            WeatherPeriodParser.parse("когда потеплеет", now),
+        )
+        assertEquals(
+            WeatherPeriod.TrendOutlook(nowHour, 12, TrendDirection.COLD),
+            WeatherPeriodParser.parse("когда похолодает", now),
+        )
+    }
+
+    @Test
     fun unknownTextReturnsNull() {
         assertEquals(null, WeatherPeriodParser.parse("абракадабра", today))
     }
@@ -176,6 +253,93 @@ class WeatherSkillTest {
         assertTrue(weekend.text, weekend.text.startsWith("На выходные в Магнитогорске: в субботу"))
         assertTrue(weekend.text.contains("в воскресенье"))
         assertEquals(2, weekend.displayText.lines().count { it.startsWith("• ") })
+    }
+
+    @Test
+    fun buildsHourlyPointAndHourlyRangeReports() = runBlocking {
+        val evening = skill.report("Магнитогорск", WeatherPeriod.HourlyAt(today.atTime(18, 0)), zone)
+        assertTrue(evening.text, evening.text.startsWith("Сегодня в 18:00 в Магнитогорске +4°"))
+        assertTrue(evening.text.contains("ощущается как +3°"))
+        assertTrue(evening.text.contains("Небольшой дождь"))
+        assertTrue(evening.text.contains("ветер 4 м/с"))
+        assertTrue(evening.text.contains("вероятность осадков 70%"))
+        assertTrue(evening.text.contains("осадки 1,5 мм"))
+        assertTrue(evening.displayText.contains("Сегодня, 14 декабря, 18:00, Магнитогорск:"))
+        assertEquals("hourly_at", evening.data["when"]?.jsonPrimitive?.content)
+        assertNotNull(evening.data["hourly"])
+        assertTrue(evening.modelText.contains("18:00 (сегодня, 2026-12-14)"))
+
+        val range = skill.report(
+            "Магнитогорск",
+            WeatherPeriod.HourlyRange(today.atTime(14, 0), 3, HourlyRangeKind.HOURS),
+            zone,
+        )
+        assertTrue(range.text, range.text.startsWith("Почасовой прогноз в Магнитогорске на ближайшие 3 часа:"))
+        assertTrue(range.displayText.startsWith("Почасовой прогноз в Магнитогорске на ближайшие 3 часа"))
+        assertEquals(3, range.displayText.lines().count { it.startsWith("• ") })
+        assertEquals(3, (range.data["hours"] as JsonArray).size)
+        assertEquals("hourly_range", range.data["when"]?.jsonPrimitive?.content)
+
+        try {
+            skill.report("Магнитогорск", WeatherPeriod.HourlyAt(today.plusDays(20).atTime(10, 0)), zone)
+            fail("expected out_of_range")
+        } catch (e: WeatherPeriodException) {
+            assertEquals("out_of_range", e.code)
+        }
+    }
+
+    @Test
+    fun answersRainQuestionsAndWarmingTrends() = runBlocking {
+        val dry = skill.report(
+            "Магнитогорск",
+            WeatherPeriod.RainOutlook(today.atTime(14, 0), 2, PrecipKind.RAIN, RainQuestion.YES_NO),
+            zone,
+        )
+        assertEquals("Нет, в ближайшие 2 часа в Магнитогорске дождя не ожидается.", dry.text)
+
+        val later = skill.report(
+            "Магнитогорск",
+            WeatherPeriod.RainOutlook(today.atTime(14, 0), 6, PrecipKind.RAIN, RainQuestion.YES_NO),
+            zone,
+        )
+        assertTrue(later.text, later.text.startsWith("Да, дождь ожидается около 18:00"))
+        assertTrue(later.text.contains("вероятность до 70%"))
+        assertEquals("false", dry.data["willPrecip"]?.jsonPrimitive?.content)
+        assertEquals("true", later.data["willPrecip"]?.jsonPrimitive?.content)
+
+        val end = skill.report(
+            "Магнитогорск",
+            WeatherPeriod.RainOutlook(today.atTime(14, 0), 12, PrecipKind.RAIN, RainQuestion.WHEN_END),
+            zone,
+        )
+        assertTrue(
+            end.text,
+            end.text.startsWith("Сейчас дождя нет. Ближайший дождь ожидается около 18:00 и закончится около 20:00."),
+        )
+
+        now = Instant.parse("2026-12-14T13:00:00Z").toEpochMilli() // 18:00 local
+        val raining = skill.report(
+            "Магнитогорск",
+            WeatherPeriod.RainOutlook(today.atTime(18, 0), 12, PrecipKind.RAIN, RainQuestion.WHEN_END),
+            zone,
+        )
+        assertEquals("Сейчас идёт дождь, он закончится около 20:00.", raining.text)
+
+        now = Instant.parse("2026-12-14T09:00:00Z").toEpochMilli() // 14:00 local
+        val warm = skill.report(
+            "Магнитогорск",
+            WeatherPeriod.TrendOutlook(today.atTime(14, 0), 12, TrendDirection.WARM),
+            zone,
+        )
+        assertTrue(warm.text, warm.text.startsWith("В Магнитогорске в ближайшие 12 часов:"))
+        assertTrue(warm.text.contains("к 17:00 потеплеет до +8° (сейчас +5°)."))
+
+        val cold = skill.report(
+            "Магнитогорск",
+            WeatherPeriod.TrendOutlook(today.atTime(14, 0), 12, TrendDirection.COLD),
+            zone,
+        )
+        assertTrue(cold.text, cold.text.contains("к 20:00 похолодает до +2° (сейчас +5°)."))
     }
 
     @Test
@@ -364,6 +528,104 @@ class WeatherModuleTest {
     }
 
     @Test
+    fun hourlyAndRainCallsWorkThroughTheModuleTool() = runBlocking {
+        val hourly = module.execute(
+            context(
+                content = "Какая погода в Москве через 2 часа?",
+                args = buildJsonObject {
+                    put("city", "Москва")
+                    put("when", "через 2 часа")
+                },
+            ),
+            tool,
+        )
+        assertTrue(hourly.text, hourly.ok)
+        assertTrue(hourly.text, hourly.text.startsWith("Сегодня в 16:00 в Москве"))
+        assertEquals("hourly_at", hourly.data?.jsonObject?.get("when")?.jsonPrimitive?.content)
+
+        val rain = module.execute(
+            context(
+                content = "Будет ли дождь в Москве в ближайшие 2 часа?",
+                args = buildJsonObject {
+                    put("city", "Москва")
+                    put("when", "будет ли дождь в ближайшие 2 часа")
+                },
+            ),
+            tool,
+        )
+        assertTrue(rain.text, rain.ok)
+        assertEquals("Нет, в ближайшие 2 часа в Москве дождя не ожидается.", rain.text)
+        assertEquals("rain_outlook", rain.data?.jsonObject?.get("when")?.jsonPrimitive?.content)
+    }
+
+    @Test
+    fun widgetsRenderNewCards() = runBlocking {
+        val original = java.util.TimeZone.getDefault()
+        try {
+            java.util.TimeZone.setDefault(java.util.TimeZone.getTimeZone("Asia/Yekaterinburg"))
+            val current = module.widgetProvider("weather.current")!!
+                .render(widgetContext("weather.current", moduleSettings = buildJsonObject { put("city", "Казань") }))
+            assertTrue(current is WidgetPayload.Card)
+            current as WidgetPayload.Card
+            assertEquals("Погода · Казань", current.title)
+            assertEquals("+5°", current.value)
+            assertTrue(current.subtitle?.startsWith("Пасмурно") == true)
+            assertTrue(current.lines.any { it.startsWith("Сегодня +1…+7°") })
+            assertTrue(current.lines.any { it.contains("Ветер 3 м/с (ЮЗ)") })
+            assertEquals("weather.get", current.actions.single().tool)
+            assertEquals("Казань", current.actions.single().args["city"]?.jsonPrimitive?.content)
+
+            val tomorrow = module.widgetProvider("weather.tomorrow")!!
+                .render(widgetContext("weather.tomorrow", moduleSettings = buildJsonObject { put("city", "Казань") }))
+            assertTrue(tomorrow is WidgetPayload.Card)
+            tomorrow as WidgetPayload.Card
+            assertEquals("Завтра · Казань", tomorrow.title)
+            assertEquals("0…+6°", tomorrow.value)
+            assertTrue(tomorrow.lines.any { it.startsWith("Осадки:") })
+
+            val hourly = module.widgetProvider("weather.hourly")!!
+                .render(widgetContext("weather.hourly", moduleSettings = buildJsonObject { put("city", "Казань") }))
+            assertTrue(hourly is WidgetPayload.Card)
+            hourly as WidgetPayload.Card
+            assertEquals("По часам · Казань", hourly.title)
+            assertEquals("+5°", hourly.value)
+            assertTrue(hourly.lines.any { it.startsWith("18:00 — +4°, небольшой дождь, осадки 70%") })
+
+            assertEquals(null, module.widgetProvider("weather.other"))
+        } finally {
+            java.util.TimeZone.setDefault(original)
+        }
+    }
+
+    private fun widgetContext(
+        widgetId: String,
+        settings: JsonObject = buildJsonObject { },
+        moduleSettings: JsonObject = buildJsonObject { },
+    ): WidgetContext = WidgetContext(
+        moduleId = "weather",
+        widgetId = widgetId,
+        instanceId = "test-instance",
+        userId = "test-user",
+        size = WidgetSize.MEDIUM,
+        settings = settings,
+        moduleSettings = moduleSettings,
+        secrets = buildJsonObject { },
+        locale = "ru-RU",
+        storage = object : ModuleStorage {
+            private val values = mutableMapOf<String, String>()
+            override fun getString(key: String): String? = values[key]
+            override fun putString(key: String, value: String) {
+                values[key] = value
+            }
+            override fun remove(key: String) {
+                values.remove(key)
+            }
+            override fun file(name: String): File =
+                File(System.getProperty("java.io.tmpdir"), "afina-weather-test-$name")
+        },
+    )
+
+    @Test
     fun invalidPeriodAndUnknownCityReturnActionableErrors() = runBlocking {
         val badPeriod = module.execute(
             context(
@@ -411,8 +673,8 @@ class WeatherManifestTest {
     @Test
     fun manifestDeclaresAgentToolSettingsWidgetsAndExactTriggers() {
         assertEquals("weather", root["id"]?.jsonPrimitive?.content)
-        assertEquals("0.3.0", root["version"]?.jsonPrimitive?.content)
-        assertEquals("0.7.12", root["minServerVersion"]?.jsonPrimitive?.content)
+        assertEquals("0.4.0", root["version"]?.jsonPrimitive?.content)
+        assertEquals("0.7.21", root["minServerVersion"]?.jsonPrimitive?.content)
         val tools = root["tools"] as JsonArray
         assertEquals(1, tools.size)
         val tool = tools.single().jsonObject
@@ -451,10 +713,11 @@ class WeatherManifestTest {
             }
         }
         val widgets = root["widgets"] as JsonArray
-        assertTrue(widgets.size >= 2)
+        assertTrue(widgets.size >= 3)
         for (element in widgets) {
             val widget = element.jsonObject
             assertEquals("weather.get", widget["tool"]?.jsonPrimitive?.content)
+            assertEquals("true", widget["provider"]?.jsonPrimitive?.content)
             assertNotNull(widget["settings"]?.jsonObject?.get("properties")?.jsonObject?.get("city"))
         }
         assertNotNull(root["settings"]?.jsonObject?.get("properties")?.jsonObject?.get("city"))
@@ -580,23 +843,31 @@ private class FakeOpenMeteo(private val today: LocalDate) {
             val temps = mutableListOf<Double>()
             val feels = mutableListOf<Double>()
             val precip = mutableListOf<Int>()
+            val mm = mutableListOf<Double>()
             val codes = mutableListOf<Int>()
             val winds = mutableListOf<Double>()
             dates.forEachIndexed { dayIndex, date ->
                 for (hour in 0..23) {
                     times += "${date}T${"%02d".format(hour)}:00"
-                    if (dayIndex == 1 && hour == 9) {
-                        temps += -2.0
-                        feels += -4.0
-                        precip += 10
-                        codes += 1
-                        winds += 2.0
-                    } else {
-                        temps += 5.0
-                        feels += 2.0
-                        precip += 10
-                        codes += 3
-                        winds += 3.0
+                    when {
+                        dayIndex == 1 && hour == 9 -> {
+                            temps += -2.0; feels += -4.0; precip += 10; mm += 0.0; codes += 1; winds += 2.0
+                        }
+                        dayIndex == 0 && hour == 17 -> {
+                            temps += 8.0; feels += 7.0; precip += 10; mm += 0.0; codes += 3; winds += 3.0
+                        }
+                        dayIndex == 0 && hour == 18 -> {
+                            temps += 4.0; feels += 3.0; precip += 70; mm += 1.5; codes += 61; winds += 4.0
+                        }
+                        dayIndex == 0 && hour == 19 -> {
+                            temps += 3.0; feels += 2.0; precip += 70; mm += 0.8; codes += 61; winds += 3.0
+                        }
+                        dayIndex == 0 && hour == 20 -> {
+                            temps += 2.0; feels += 0.0; precip += 20; mm += 0.0; codes += 3; winds += 3.0
+                        }
+                        else -> {
+                            temps += 5.0; feels += 2.0; precip += 10; mm += 0.0; codes += 3; winds += 3.0
+                        }
                     }
                 }
             }
@@ -604,6 +875,7 @@ private class FakeOpenMeteo(private val today: LocalDate) {
             put("temperature_2m", buildJsonArray { temps.forEach { add(JsonPrimitive(it)) } })
             put("apparent_temperature", buildJsonArray { feels.forEach { add(JsonPrimitive(it)) } })
             put("precipitation_probability", buildJsonArray { precip.forEach { add(JsonPrimitive(it)) } })
+            put("precipitation", buildJsonArray { mm.forEach { add(JsonPrimitive(it)) } })
             put("weather_code", buildJsonArray { codes.forEach { add(JsonPrimitive(it)) } })
             put("wind_speed_10m", buildJsonArray { winds.forEach { add(JsonPrimitive(it)) } })
         }

@@ -74,6 +74,33 @@ internal class WeatherSkill(
             WeatherReportBuilder.build(bundle, period, today)
         }
 
+    suspend fun widgetData(city: String, hours: Int, zone: ZoneId): WidgetWeather =
+        withContext(Dispatchers.IO) {
+            val bundle = bundle(city)
+            val now = Instant.ofEpochMilli(clock()).atZone(zone).toLocalDateTime()
+            val today = now.toLocalDate()
+            val start = now.withMinute(0).withSecond(0).withNano(0)
+            val dailyByDate = bundle.daily.associateBy { it.date }
+            val todayDay = dailyByDate[today] ?: bundle.daily.firstOrNull()
+            val tomorrowDay = dailyByDate[today.plusDays(1)] ?: bundle.daily.getOrNull(1)
+            val hourly = (0 until hours.coerceIn(1, 24)).mapNotNull { offset ->
+                val target = start.plusHours(offset.toLong())
+                bundle.hourly.firstOrNull { it.time == target }
+                    ?: bundle.hourly
+                        .filter { it.time.toLocalDate() == target.toLocalDate() && it.temperature != null }
+                        .minByOrNull { kotlin.math.abs(it.time.hour - target.hour) }
+            }
+            WidgetWeather(
+                place = bundle.place,
+                timezone = bundle.timezone,
+                current = bundle.current,
+                today = todayDay,
+                tomorrow = tomorrowDay,
+                hours = hourly,
+                fetchedAt = bundle.fetchedAt,
+            )
+        }
+
     private fun bundle(city: String): ForecastBundle {
         val clean = cleanCity(city).ifBlank { DEFAULT_CITY }
         val key = clean.lowercase(Locale("ru", "RU"))
@@ -185,7 +212,7 @@ internal class WeatherSkill(
         val currentFields = "temperature_2m,relative_humidity_2m,apparent_temperature,is_day," +
             "precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m"
         val hourlyFields = "temperature_2m,apparent_temperature,precipitation_probability," +
-            "weather_code,wind_speed_10m"
+            "precipitation,weather_code,wind_speed_10m"
         val dailyFields = "weather_code,temperature_2m_max,temperature_2m_min," +
             "apparent_temperature_max,apparent_temperature_min,sunrise,sunset,uv_index_max," +
             "precipitation_sum,precipitation_probability_max,wind_speed_10m_max," +
@@ -254,6 +281,7 @@ internal class WeatherSkill(
                     temperature = hourlyObj.doubleAt("temperature_2m", index)?.roundToInt(),
                     feelsLike = hourlyObj.doubleAt("apparent_temperature", index)?.roundToInt(),
                     precipitationChance = hourlyObj.doubleAt("precipitation_probability", index)?.roundToInt(),
+                    precipitationMm = hourlyObj.doubleAt("precipitation", index),
                     weatherCode = code,
                     condition = code?.let { weatherText(it) },
                     windMs = hourlyObj.doubleAt("wind_speed_10m", index)?.roundToInt(),

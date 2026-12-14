@@ -7,6 +7,10 @@ import dev.afina.core.integrations.ModuleManifest
 import dev.afina.core.integrations.ToolCallContext
 import dev.afina.core.integrations.ToolCallResult
 import dev.afina.core.integrations.ToolManifest
+import dev.afina.core.integrations.WidgetContext
+import dev.afina.core.integrations.WidgetModule
+import dev.afina.core.integrations.WidgetPayload
+import dev.afina.core.integrations.WidgetProvider
 import dev.afina.core.integrations.stringArg
 import kotlinx.coroutines.CancellationException
 import java.time.Instant
@@ -17,12 +21,12 @@ class EntryPoint : ModuleFactory {
         WeatherModule(WeatherSkill(), manifest)
 }
 
-/** Current weather and multi-day forecast via Open-Meteo, exposed as one agent tool. */
+/** Current weather, hourly details and multi-day forecast via Open-Meteo. */
 internal class WeatherModule(
     private val weather: WeatherSkill,
     override val manifest: ModuleManifest,
     private val clock: () -> Long = { System.currentTimeMillis() },
-) : BuiltinModule {
+) : BuiltinModule, WidgetModule {
 
     override suspend fun execute(context: ToolCallContext, tool: ToolManifest): ToolCallResult {
         if (tool.name != "weather.get" && tool.name != "weather_now") {
@@ -35,17 +39,19 @@ internal class WeatherModule(
         val rawWhen = context.args.stringArg("when")?.trim().orEmpty()
         val requestText = context.request?.content.orEmpty()
         val zone = zoneOf(context.request?.timezone)
-        val today = Instant.ofEpochMilli(clock()).atZone(zone).toLocalDate()
+        val nowDateTime = Instant.ofEpochMilli(clock()).atZone(zone).toLocalDateTime()
 
         val period = when {
-            rawWhen.isNotBlank() -> WeatherPeriodParser.parse(rawWhen, today)
-                ?: WeatherPeriodParser.parse(requestText, today)
+            rawWhen.isNotBlank() -> WeatherPeriodParser.parse(rawWhen, nowDateTime)
+                ?: WeatherPeriodParser.parse(requestText, nowDateTime)
                 ?: return ToolCallResult.failure(
                     "invalid_args",
                     "Не понял срок «${rawWhen.take(80)}». Спросите про погоду сейчас, сегодня, завтра, " +
-                        "послезавтра, в конкретный день, на выходные или на несколько дней (до 16).",
+                        "послезавтра, в конкретный день, на выходные, на несколько дней (до 16), " +
+                        "по часам или в конкретное время.",
                 )
-            requestText.isNotBlank() -> WeatherPeriodParser.parse(requestText, today) ?: WeatherPeriod.Now
+            requestText.isNotBlank() ->
+                WeatherPeriodParser.parse(requestText, nowDateTime) ?: WeatherPeriod.Now
             else -> WeatherPeriod.Now
         }
 
@@ -75,6 +81,33 @@ internal class WeatherModule(
                 "module_error",
                 "Не удалось получить погоду для «${city.take(60)}». Проверьте интернет на телефоне и попробуйте ещё раз.",
             )
+        }
+    }
+
+    override fun widgetProvider(widgetId: String): WidgetProvider? = when (widgetId) {
+        "weather.current" -> WidgetProvider { context -> renderWidget(context, "current") }
+        "weather.tomorrow" -> WidgetProvider { context -> renderWidget(context, "tomorrow") }
+        "weather.hourly" -> WidgetProvider { context -> renderWidget(context, "hourly") }
+        else -> null
+    }
+
+    private suspend fun renderWidget(context: WidgetContext, kind: String): WidgetPayload {
+        val city = context.settings.stringArg("city")?.trim().orEmpty()
+            .ifBlank { context.moduleSettings.stringArg("city")?.trim().orEmpty() }
+            .ifBlank { DEFAULT_CITY }
+        return try {
+            val data = weather.widgetData(city, if (kind == "hourly") 12 else 8, ZoneId.systemDefault())
+            when (kind) {
+                "current" -> WeatherReportBuilder.buildCurrentWidget(data, city)
+                "tomorrow" -> WeatherReportBuilder.buildTomorrowWidget(data, city)
+                else -> WeatherReportBuilder.buildHourlyWidget(data, city)
+            }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: CityNotFoundException) {
+            WidgetPayload.Error("Не нашёл город «${e.query.take(40)}». Проверьте настройки виджета.")
+        } catch (e: Throwable) {
+            WidgetPayload.Error("Не удалось получить погоду. Проверьте интернет.")
         }
     }
 
