@@ -1,185 +1,352 @@
 package dev.afina.modules.weather
 
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
-import kotlinx.serialization.json.*
+import kotlinx.serialization.json.Json
+import kotlinx.serialization.json.JsonArray
+import kotlinx.serialization.json.JsonElement
+import kotlinx.serialization.json.JsonNull
+import kotlinx.serialization.json.JsonObject
+import kotlinx.serialization.json.JsonPrimitive
+import kotlinx.serialization.json.booleanOrNull
+import kotlinx.serialization.json.contentOrNull
+import kotlinx.serialization.json.doubleOrNull
+import kotlinx.serialization.json.intOrNull
+import kotlinx.serialization.json.jsonObject
+import kotlinx.serialization.json.jsonPrimitive
 import java.net.HttpURLConnection
 import java.net.Proxy
 import java.net.URL
 import java.net.URLEncoder
+import java.time.Instant
+import java.time.LocalDate
+import java.time.LocalDateTime
+import java.time.ZoneId
 import java.util.Locale
 import java.util.concurrent.ConcurrentHashMap
 import kotlin.math.roundToInt
 
 /**
- * Fast local weather lookup. It deliberately does not use the LLM or generic
- * web search: one geocoding call (cached) and one Open-Meteo forecast call.
- * The result is a short spoken sentence, similar to the time skill.
+ * Open-Meteo client owned by the weather module. It stores a 10-minute cache
+ * per requested city and returns the last known forecast if a refresh fails.
+ * Network transport is injectable so tests never touch the real API.
  */
-data class WeatherSnapshot(
-    val city: String,
-    val temperature: Int,
-    val feelsLike: Int?,
-    val condition: String,
-    val windMs: Int?,
-    val minToday: Int?,
-    val maxToday: Int?,
-    val precipitationChance: Int?,
-    val updatedAt: Long,
-    val latitude: Double,
-    val longitude: Double,
-    val text: String,
-)
+internal class WeatherSkill(
+    private val clock: () -> Long = { System.currentTimeMillis() },
+    private val fetchJson: (String) -> JsonElement = ::httpJson,
+) {
+    private data class CachedBundle(val at: Long, val bundle: ForecastBundle)
 
-internal class WeatherSkill {
-    private data class Place(val name: String, val latitude: Double, val longitude: Double)
-    private data class Cached(val at: Long, val snapshot: WeatherSnapshot)
+    private val cache = ConcurrentHashMap<String, CachedBundle>()
+    private val placeCache = ConcurrentHashMap<String, Place>()
 
-    private val cache = ConcurrentHashMap<String, Cached>()
-    private val cityIn = mapOf(
-        "Магнитогорск" to "Магнитогорске",
-        "Москва" to "Москве",
-        "Санкт-Петербург" to "Санкт-Петербурге",
-        "Казань" to "Казани",
-        "Екатеринбург" to "Екатеринбурге",
-        "Новосибирск" to "Новосибирске",
-        "Владивосток" to "Владивостоке",
-        "Краснодар" to "Краснодаре",
-        "Самара" to "Самаре",
-        "Уфа" to "Уфе",
-        "Челябинск" to "Челябинске",
-        "Омск" to "Омске",
-        "Красноярск" to "Красноярске",
-        "Иркутск" to "Иркутске",
-        "Якутск" to "Якутске",
-        "Сочи" to "Сочи",
+    private val placeAliases = mapOf(
+        "питер" to "Санкт-Петербург",
+        "спб" to "Санкт-Петербург",
+        "петербург" to "Санкт-Петербург",
+        "санкт петербург" to "Санкт-Петербург",
+        "st petersburg" to "Санкт-Петербург",
+        "saint petersburg" to "Санкт-Петербург",
+        "spb" to "Санкт-Петербург",
+        "мск" to "Москва",
+        "moscow" to "Москва",
+        "екб" to "Екатеринбург",
+        "yekaterinburg" to "Екатеринбург",
+        "нск" to "Новосибирск",
+        "novosibirsk" to "Новосибирск",
+        "нн" to "Нижний Новгород",
+        "нижнем новгороде" to "Нижний Новгород",
+        "великом новгороде" to "Великий Новгород",
+        "рнд" to "Ростов-на-Дону",
+        "ростове-на-дону" to "Ростов-на-Дону",
+        "ростове на дону" to "Ростов-на-Дону",
+        "набережных челнах" to "Набережные Челны",
+        "крд" to "Краснодар",
+        "kazan" to "Казань",
+        "sochi" to "Сочи",
     )
 
-    /**
-     * Structured weather for the desk dashboard. The same 10-minute cache is
-     * shared with voice questions, so the dashboard never doubles the network
-     * traffic. On a network error the last known value is returned when one is
-     * available; the dashboard shows its age.
-     */
-    suspend fun snapshot(city: String = "Магнитогорск"): WeatherSnapshot = withContext(Dispatchers.IO) {
-        val key = city.trim().ifBlank { "Магнитогорск" }.lowercase(Locale("ru", "RU"))
-        val cached = cache[key]
-        if (cached != null && System.currentTimeMillis() - cached.at < 10 * 60_000L) {
-            return@withContext cached.snapshot
+    suspend fun report(city: String, period: WeatherPeriod, zone: ZoneId): WeatherReport =
+        withContext(Dispatchers.IO) {
+            val bundle = bundle(city)
+            val today = Instant.ofEpochMilli(clock()).atZone(zone).toLocalDate()
+            WeatherReportBuilder.build(bundle, period, today)
         }
-        try {
-            val place = geocode(city)
-            val fresh = forecast(place)
-            cache[key] = Cached(System.currentTimeMillis(), fresh)
+
+    private fun bundle(city: String): ForecastBundle {
+        val clean = cleanCity(city).ifBlank { DEFAULT_CITY }
+        val key = clean.lowercase(Locale("ru", "RU"))
+        val now = clock()
+        val cached = cache[key]
+        if (cached != null && now - cached.at < CACHE_TTL_MS) return cached.bundle
+        return try {
+            val place = resolvePlace(clean)
+            val fresh = fetchForecast(place, now)
+            cache[key] = CachedBundle(now, fresh)
             fresh
+        } catch (e: CancellationException) {
+            throw e
         } catch (e: Throwable) {
-            cached?.snapshot ?: throw e
+            cached?.bundle ?: throw e
         }
     }
 
-    private fun geocode(city: String): Place {
-        if (city.contains("магнитогорск", ignoreCase = true)) {
-            // Known home city; avoids a geocoding request on every cold start.
-            return Place("Магнитогорск", 53.4186, 59.0472)
+    private fun resolvePlace(raw: String): Place {
+        val clean = cleanCity(raw)
+        if (clean.isBlank()) throw CityNotFoundException(raw)
+        if (clean.contains("магнитогорск", ignoreCase = true)) return HOME_PLACE
+        val key = clean.lowercase(Locale("ru", "RU"))
+        placeCache[key]?.let { return it }
+
+        val candidates = linkedMapOf<String, String>()
+        fun add(value: String) {
+            val v = value.trim()
+            if (v.isNotEmpty()) candidates.putIfAbsent(v.lowercase(Locale("ru", "RU")), v)
         }
-        val encoded = URLEncoder.encode(city, "UTF-8")
-        val root = getJson(
+        placeAliases[key]?.let { add(it) }
+        add(clean)
+        add(clean.substringBefore(',').trim())
+        cityVariants(clean).forEach { add(it) }
+
+        for (candidate in candidates.values.take(8)) {
+            val candidateKey = candidate.lowercase(Locale("ru", "RU"))
+            placeCache[candidateKey]?.let { found ->
+                placeCache[key] = found
+                return found
+            }
+            val found = searchPlace(candidate) ?: continue
+            placeCache[key] = found
+            placeCache[candidateKey] = found
+            placeCache[found.name.lowercase(Locale("ru", "RU"))] = found
+            return found
+        }
+        throw CityNotFoundException(clean)
+    }
+
+    private fun cleanCity(raw: String): String {
+        var text = raw.trim().trim('«', '»', '"', '\'')
+        text = text.replace(Regex("\\s+"), " ").trim()
+        text = text.replace(
+            Regex("^(?:в|во|из|на|по|к|ко|о|об|обо|у|для|до|от)\\s+", RegexOption.IGNORE_CASE),
+            "",
+        ).trim()
+        return text.trimEnd('.', '!', '?', ',', ';', ':')
+    }
+
+    private fun cityVariants(clean: String): List<String> {
+        val out = linkedMapOf<String, String>()
+        fun add(value: String) {
+            val v = value.trim()
+            if (v.isNotEmpty()) out.putIfAbsent(v.lowercase(Locale("ru", "RU")), v)
+        }
+        val bases = listOf(clean, clean.substringBefore(',').trim()).distinct()
+        for (base in bases) {
+            val low = base.lowercase(Locale("ru", "RU"))
+            when {
+                low.endsWith("е") -> {
+                    val stem = base.dropLast(1)
+                    add(stem + "а")
+                    add(stem + "я")
+                    add(stem)
+                }
+                low.endsWith("и") -> {
+                    val stem = base.dropLast(1)
+                    add(stem + "ь")
+                    add(stem + "я")
+                    add(stem + "а")
+                }
+                low.endsWith("ы") || low.endsWith("у") -> add(base.dropLast(1) + "а")
+                low.endsWith("ой") -> add(base.dropLast(2) + "а")
+            }
+        }
+        return out.values.toList()
+    }
+
+    private fun searchPlace(name: String): Place? {
+        val encoded = URLEncoder.encode(name, "UTF-8")
+        val root = fetchJson(
             "https://geocoding-api.open-meteo.com/v1/search?name=$encoded&count=1&language=ru&format=json",
         ).jsonObject
-        val first = root["results"]?.jsonArray?.firstOrNull()?.jsonObject
-            ?: throw IllegalStateException("город не найден")
-        val name = first["name"]?.jsonPrimitive?.contentOrNull ?: city
-        val lat = first["latitude"]?.jsonPrimitive?.doubleOrNull ?: throw IllegalStateException("нет координат")
-        val lon = first["longitude"]?.jsonPrimitive?.doubleOrNull ?: throw IllegalStateException("нет координат")
-        return Place(name, lat, lon)
-    }
-
-    private fun forecast(place: Place): WeatherSnapshot {
-        val url = "https://api.open-meteo.com/v1/forecast" +
-            "?latitude=${place.latitude}&longitude=${place.longitude}" +
-            "&current=temperature_2m,apparent_temperature,relative_humidity_2m,precipitation,weather_code,wind_speed_10m" +
-            "&daily=temperature_2m_max,temperature_2m_min,precipitation_probability_max" +
-            "&timezone=auto&forecast_days=1&wind_speed_unit=ms"
-        val root = getJson(url).jsonObject
-        val current = root["current"]?.jsonObject ?: throw IllegalStateException("нет current")
-        val daily = root["daily"]?.jsonObject
-        val temp = current["temperature_2m"]?.jsonPrimitive?.doubleOrNull?.roundToInt()
-            ?: throw IllegalStateException("нет температуры")
-        val feels = current["apparent_temperature"]?.jsonPrimitive?.doubleOrNull?.roundToInt()
-        val code = current["weather_code"]?.jsonPrimitive?.intOrNull ?: -1
-        val wind = current["wind_speed_10m"]?.jsonPrimitive?.doubleOrNull?.roundToInt()
-        val max = daily?.get("temperature_2m_max")?.jsonArray?.firstOrNull()?.jsonPrimitive?.doubleOrNull?.roundToInt()
-        val min = daily?.get("temperature_2m_min")?.jsonArray?.firstOrNull()?.jsonPrimitive?.doubleOrNull?.roundToInt()
-        val precipitation = daily?.get("precipitation_probability_max")?.jsonArray?.firstOrNull()
-            ?.jsonPrimitive?.intOrNull
-
-        val text = StringBuilder()
-        val where = cityIn[place.name]?.let { "в $it" } ?: "в городе ${place.name}"
-        text.append("Сейчас $where: ${signed(temp)}°")
-        if (feels != null) text.append(", ощущается как ${signed(feels)}°")
-        text.append(". ${weatherText(code)}")
-        if (wind != null) text.append(", ветер ${wind} м/с")
-        text.append(".")
-        if (min != null && max != null) text.append(" Сегодня ${signed(min)}…${signed(max)}°")
-        if (precipitation != null) text.append(", вероятность осадков $precipitation%")
-        if (min != null || precipitation != null) text.append(".")
-
-        return WeatherSnapshot(
-            city = place.name,
-            temperature = temp,
-            feelsLike = feels,
-            condition = weatherText(code),
-            windMs = wind,
-            minToday = min,
-            maxToday = max,
-            precipitationChance = precipitation,
-            updatedAt = System.currentTimeMillis(),
-            latitude = place.latitude,
-            longitude = place.longitude,
-            text = text.toString(),
+        val first = (root["results"] as? JsonArray)?.firstOrNull() as? JsonObject ?: return null
+        val placeName = first.stringOrNull("name") ?: name
+        val latitude = first.doubleOrNull("latitude") ?: return null
+        val longitude = first.doubleOrNull("longitude") ?: return null
+        return Place(
+            name = placeName,
+            latitude = latitude,
+            longitude = longitude,
+            country = first.stringOrNull("country"),
+            admin1 = first.stringOrNull("admin1"),
         )
     }
 
-    private fun signed(value: Int): String = if (value > 0) "+$value" else value.toString()
+    private fun fetchForecast(place: Place, now: Long): ForecastBundle {
+        val currentFields = "temperature_2m,relative_humidity_2m,apparent_temperature,is_day," +
+            "precipitation,weather_code,cloud_cover,surface_pressure,wind_speed_10m,wind_direction_10m"
+        val hourlyFields = "temperature_2m,apparent_temperature,precipitation_probability," +
+            "weather_code,wind_speed_10m"
+        val dailyFields = "weather_code,temperature_2m_max,temperature_2m_min," +
+            "apparent_temperature_max,apparent_temperature_min,sunrise,sunset,uv_index_max," +
+            "precipitation_sum,precipitation_probability_max,wind_speed_10m_max," +
+            "wind_gusts_10m_max,wind_direction_10m_dominant"
+        val url = "https://api.open-meteo.com/v1/forecast" +
+            "?latitude=${place.latitude}&longitude=${place.longitude}" +
+            "&current=$currentFields" +
+            "&hourly=$hourlyFields" +
+            "&daily=$dailyFields" +
+            "&timezone=auto&forecast_days=$MAX_FORECAST_DAYS&wind_speed_unit=ms"
+        val root = fetchJson(url).jsonObject
+        val timezone = root.stringOrNull("timezone") ?: ZoneId.systemDefault().id
 
-    private fun weatherText(code: Int): String = when (code) {
-        0 -> "Ясно"
-        1 -> "Преимущественно ясно"
-        2 -> "Переменная облачность"
-        3 -> "Пасмурно"
-        45, 48 -> "Туман"
-        51, 53, 55 -> "Морось"
-        56, 57 -> "Ледяная морось"
-        61 -> "Небольшой дождь"
-        63 -> "Дождь"
-        65 -> "Сильный дождь"
-        66, 67 -> "Ледяной дождь"
-        71 -> "Небольшой снег"
-        73 -> "Снег"
-        75 -> "Сильный снег"
-        77 -> "Снежные зёрна"
-        80 -> "Небольшие ливни"
-        81 -> "Ливни"
-        82 -> "Сильные ливни"
-        85, 86 -> "Снежные ливни"
-        95 -> "Гроза"
-        96, 99 -> "Гроза с градом"
-        else -> "Облачно"
-    }
+        val currentObj = root["current"] as? JsonObject ?: throw IllegalStateException("нет current")
+        val temperature = currentObj.doubleOrNull("temperature_2m")?.roundToInt()
+            ?: throw IllegalStateException("нет температуры")
+        val currentCode = currentObj.intOrNull("weather_code")
+        val current = CurrentWeather(
+            time = currentObj.stringOrNull("time"),
+            temperature = temperature,
+            feelsLike = currentObj.doubleOrNull("apparent_temperature")?.roundToInt(),
+            weatherCode = currentCode,
+            condition = weatherText(currentCode),
+            windMs = currentObj.doubleOrNull("wind_speed_10m")?.roundToInt(),
+            windDirectionDeg = currentObj.doubleOrNull("wind_direction_10m")?.roundToInt(),
+            humidity = currentObj.doubleOrNull("relative_humidity_2m")?.roundToInt(),
+            pressureHpa = currentObj.doubleOrNull("surface_pressure"),
+            cloudCover = currentObj.doubleOrNull("cloud_cover")?.roundToInt(),
+            precipitationMm = currentObj.doubleOrNull("precipitation"),
+            isDay = currentObj.booleanOrNull("is_day"),
+        )
 
-    private fun getJson(url: String): JsonElement {
-        val conn = URL(url).openConnection(Proxy.NO_PROXY) as HttpURLConnection
-        conn.requestMethod = "GET"
-        conn.connectTimeout = 6_000
-        conn.readTimeout = 6_000
-        conn.setRequestProperty("Accept", "application/json")
-        conn.setRequestProperty("User-Agent", "AfinaPersonalAssistant/2.4")
-        return try {
-            val code = conn.responseCode
-            if (code !in 200..299) throw IllegalStateException("HTTP $code")
-            Json.parseToJsonElement(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
-        } finally {
-            runCatching { conn.disconnect() }
+        val dailyObj = root["daily"] as? JsonObject ?: throw IllegalStateException("нет daily")
+        val dailyTimes = dailyObj.stringList("time")
+        val days = dailyTimes.mapIndexedNotNull { index, rawDate ->
+            val date = runCatching { LocalDate.parse(rawDate) }.getOrNull() ?: return@mapIndexedNotNull null
+            val code = dailyObj.intAt("weather_code", index)
+            DailyWeather(
+                date = date,
+                weatherCode = code,
+                condition = weatherText(code),
+                minTemp = dailyObj.doubleAt("temperature_2m_min", index)?.roundToInt(),
+                maxTemp = dailyObj.doubleAt("temperature_2m_max", index)?.roundToInt(),
+                feelsMin = dailyObj.doubleAt("apparent_temperature_min", index)?.roundToInt(),
+                feelsMax = dailyObj.doubleAt("apparent_temperature_max", index)?.roundToInt(),
+                precipitationChance = dailyObj.doubleAt("precipitation_probability_max", index)?.roundToInt(),
+                precipitationSumMm = dailyObj.doubleAt("precipitation_sum", index),
+                windMaxMs = dailyObj.doubleAt("wind_speed_10m_max", index)?.roundToInt(),
+                windGustMaxMs = dailyObj.doubleAt("wind_gusts_10m_max", index)?.roundToInt(),
+                windDirectionDeg = dailyObj.doubleAt("wind_direction_10m_dominant", index)?.roundToInt(),
+                uvIndexMax = dailyObj.doubleAt("uv_index_max", index),
+                sunrise = dailyObj.stringAt("sunrise", index),
+                sunset = dailyObj.stringAt("sunset", index),
+            )
         }
+        if (days.isEmpty()) throw IllegalStateException("нет прогноза по дням")
+
+        val hourlyObj = root["hourly"] as? JsonObject
+        val hourly = if (hourlyObj == null) emptyList() else {
+            hourlyObj.stringList("time").mapIndexedNotNull { index, rawTime ->
+                val time = runCatching { LocalDateTime.parse(rawTime) }.getOrNull()
+                    ?: return@mapIndexedNotNull null
+                val code = hourlyObj.intAt("weather_code", index)
+                HourlyPoint(
+                    time = time,
+                    temperature = hourlyObj.doubleAt("temperature_2m", index)?.roundToInt(),
+                    feelsLike = hourlyObj.doubleAt("apparent_temperature", index)?.roundToInt(),
+                    precipitationChance = hourlyObj.doubleAt("precipitation_probability", index)?.roundToInt(),
+                    weatherCode = code,
+                    condition = code?.let { weatherText(it) },
+                    windMs = hourlyObj.doubleAt("wind_speed_10m", index)?.roundToInt(),
+                )
+            }
+        }
+
+        return ForecastBundle(
+            place = place,
+            timezone = timezone,
+            current = current,
+            hourly = hourly,
+            daily = days,
+            fetchedAt = now,
+        )
     }
+
+    private fun JsonObject.stringOrNull(name: String): String? {
+        val value = this[name] as? JsonPrimitive ?: return null
+        if (value is JsonNull) return null
+        return value.contentOrNull
+    }
+
+    private fun JsonObject.doubleOrNull(name: String): Double? =
+        (this[name] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.doubleOrNull
+
+    private fun JsonObject.intOrNull(name: String): Int? =
+        (this[name] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.intOrNull
+
+    private fun JsonObject.booleanOrNull(name: String): Boolean? =
+        (this[name] as? JsonPrimitive)?.takeUnless { it is JsonNull }?.booleanOrNull
+
+    private fun JsonObject.stringList(name: String): List<String> =
+        (this[name] as? JsonArray)?.mapNotNull { (it as? JsonPrimitive)?.contentOrNull }.orEmpty()
+
+    private fun JsonObject.stringAt(name: String, index: Int): String? =
+        (this[name] as? JsonArray)?.getOrNull(index)?.let { (it as? JsonPrimitive)?.contentOrNull }
+
+    private fun JsonObject.doubleAt(name: String, index: Int): Double? =
+        (this[name] as? JsonArray)?.getOrNull(index)?.let { (it as? JsonPrimitive)?.doubleOrNull }
+
+    private fun JsonObject.intAt(name: String, index: Int): Int? =
+        (this[name] as? JsonArray)?.getOrNull(index)?.let { (it as? JsonPrimitive)?.intOrNull }
+
+    companion object {
+        private const val CACHE_TTL_MS = 10 * 60_000L
+        private val HOME_PLACE = Place(
+            name = "Магнитогорск",
+            latitude = 53.4186,
+            longitude = 59.0472,
+            country = "Россия",
+            admin1 = "Челябинская область",
+        )
+    }
+}
+
+private fun httpJson(url: String): JsonElement {
+    val conn = URL(url).openConnection(Proxy.NO_PROXY) as HttpURLConnection
+    conn.requestMethod = "GET"
+    conn.connectTimeout = 5_000
+    conn.readTimeout = 5_000
+    conn.setRequestProperty("Accept", "application/json")
+    conn.setRequestProperty("User-Agent", "AfinaPersonalAssistant/2.4")
+    return try {
+        val code = conn.responseCode
+        if (code !in 200..299) throw IllegalStateException("HTTP $code")
+        Json.parseToJsonElement(conn.inputStream.bufferedReader(Charsets.UTF_8).use { it.readText() })
+    } finally {
+        runCatching { conn.disconnect() }
+    }
+}
+
+internal fun weatherText(code: Int?): String = when (code) {
+    0 -> "Ясно"
+    1 -> "Преимущественно ясно"
+    2 -> "Переменная облачность"
+    3 -> "Пасмурно"
+    45, 48 -> "Туман"
+    51, 53, 55 -> "Морось"
+    56, 57 -> "Ледяная морось"
+    61 -> "Небольшой дождь"
+    63 -> "Дождь"
+    65 -> "Сильный дождь"
+    66, 67 -> "Ледяной дождь"
+    71 -> "Небольшой снег"
+    73 -> "Снег"
+    75 -> "Сильный снег"
+    77 -> "Снежные зёрна"
+    80 -> "Небольшие ливни"
+    81 -> "Ливни"
+    82 -> "Сильные ливни"
+    85, 86 -> "Снежные ливни"
+    95 -> "Гроза"
+    96, 99 -> "Гроза с градом"
+    else -> "Облачно"
 }
