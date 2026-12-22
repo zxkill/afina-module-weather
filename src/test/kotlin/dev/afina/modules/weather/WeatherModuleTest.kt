@@ -673,7 +673,7 @@ class WeatherManifestTest {
     @Test
     fun manifestDeclaresAgentToolSettingsWidgetsAndExactTriggers() {
         assertEquals("weather", root["id"]?.jsonPrimitive?.content)
-        assertEquals("0.4.0", root["version"]?.jsonPrimitive?.content)
+        assertEquals("0.4.1", root["version"]?.jsonPrimitive?.content)
         assertEquals("0.7.21", root["minServerVersion"]?.jsonPrimitive?.content)
         val tools = root["tools"] as JsonArray
         assertEquals(1, tools.size)
