@@ -1,5 +1,19 @@
 # Погода для Афины
 
+<!-- afina-module-header -->
+<p align="center">
+  <img src="docs/screenshots/preview.png" alt="Экран модуля «Погода» в Афине Core: описание, действие и примеры запросов" width="100%">
+</p>
+
+**Официальный DEX-модуль Афины Core** · `id: weather` · версия `0.4.1` · требуется Core `0.7.21`+
+
+[Афина Core](https://github.com/zxkill/afina-core) · [Все модули](https://github.com/zxkill/afina-core#модули-и-функции-телефона) · [Релизы модуля](https://github.com/zxkill/afina-module-weather/releases/latest) · [Контракт модулей](https://github.com/zxkill/afina-core/blob/main/docs/MODULE_CONTRACT.md)
+
+Установка: **Все возможности → Каталог модулей** в Афине Core 0.10.0+ (в прежних версиях — **Возможности → Каталог модулей**). Пакет подписан официальным ключом каталога.
+
+---
+
+
 Погодный модуль Афины. Получает текущую погоду и прогноз через Open-Meteo и передаёт результат в голосовой ответ, на экран, на дашборд и агенту.
 
 ## Что умеет
@@ -33,7 +47,7 @@
 
 ## Установка
 
-Установка доступна через «Возможности → Каталог модулей» в Афине Core 0.7.21 и новее. GitHub Release содержит `module.zip` с DEX-кодом и подписанным манифестом. Исходный `manifest.json` содержит метаданные сборки.
+Установка доступна через «Все возможности → Каталог модулей» в Афине Core 0.10.0+ (требуется Core 0.7.21+). GitHub Release содержит `module.zip` с DEX-кодом и подписанным манифестом. Исходный `manifest.json` содержит метаданные сборки.
 
 [Как собрать модуль](https://github.com/zxkill/afina-core/blob/main/docs/INTEGRATIONS.md)
 
